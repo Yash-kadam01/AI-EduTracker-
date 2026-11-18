@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
@@ -27,7 +28,7 @@ db = firestore.client()
 
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 # Tries these models in order. Add GEMINI_MODEL=... in .env to try one first.
-MODELS = [m for m in [os.getenv("GEMINI_MODEL"), "gemini-3.5-flash", "gemini-2.5-flash"] if m]
+MODELS = [m for m in [os.getenv("GEMINI_MODEL"), "gemini-3.8-flash", "gemini-3.5-flash"] if m]
 LEVELS = ("Beginner", "Intermediate", "Advanced")
 
 
@@ -38,20 +39,25 @@ def txt(value, limit=300):
 def ask_json(prompt, check, system="You are an expert teacher. Reply with valid JSON only."):
     """Ask the AI for JSON. `check` validates and cleans it. Tries each model in turn."""
     last_error = None
-    for model in MODELS:
-        try:
-            resp = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system,
-                    response_mime_type="application/json",
-                ),
-            )
-            return check(json.loads(resp.text))
-        except Exception as e:
-            print(f"AI call failed with {model}:", repr(e))
-            last_error = e
+    for model in dict.fromkeys(MODELS):  # skip duplicates
+        for attempt in range(2):  # one quick retry for temporary 503 spikes
+            try:
+                resp = client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system,
+                        response_mime_type="application/json",
+                    ),
+                )
+                return check(json.loads(resp.text))
+            except Exception as e:
+                print(f"AI call failed with {model} (try {attempt + 1}):", repr(e))
+                last_error = e
+                if "503" in str(e) and attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                break  # not a temporary error: go to the next model
     raise last_error
 
 
