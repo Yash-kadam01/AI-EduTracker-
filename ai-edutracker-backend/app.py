@@ -30,6 +30,8 @@ client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 # Tries these models in order. Add GEMINI_MODEL=... in .env to try one first.
 MODELS = [m for m in [os.getenv("GEMINI_MODEL"), "gemini-3.8-flash", "gemini-3.5-flash"] if m]
 LEVELS = ("Beginner", "Intermediate", "Advanced")
+# Demo switch: set AI_ENABLED=false (Render / .env) to skip the AI and use instant templates
+AI_ENABLED = os.getenv("AI_ENABLED", "true").strip().lower() not in ("false", "0", "no", "off")
 
 
 def txt(value, limit=300):
@@ -38,6 +40,8 @@ def txt(value, limit=300):
 
 def ask_json(prompt, check, system="You are an expert teacher. Reply with valid JSON only."):
     """Ask the AI for JSON. `check` validates and cleans it. Tries each model in turn."""
+    if not AI_ENABLED:
+        raise RuntimeError("AI is switched off (AI_ENABLED=false)")
     last_error = None
     for model in dict.fromkeys(MODELS):  # skip duplicates
         for attempt in range(2):  # one quick retry for temporary 503 spikes
@@ -210,6 +214,67 @@ Reply with JSON only, in exactly this shape:
     return ask_json(prompt, check, "You are an expert quiz writer. Reply with valid JSON only.")
 
 
+# Backup quiz, used only if every AI call fails (general learning questions)
+def template_quiz(goal):
+    return [
+        {
+            "q": f"What is the best first step when starting to learn {goal}?",
+            "options": [
+                "Skip the basics and start with advanced topics",
+                "Learn the key terms and basics first",
+                "Memorise everything before practising",
+                "Wait until you feel completely ready",
+            ],
+            "answer": 1,
+            "explanation": "A strong foundation makes every later topic easier.",
+        },
+        {
+            "q": f"Which habit helps most when learning {goal}?",
+            "options": [
+                "Studying for 8 hours once a week",
+                "Only watching videos",
+                "Short, regular practice every day",
+                "Studying only before exams",
+            ],
+            "answer": 2,
+            "explanation": "Regular practice beats occasional long sessions.",
+        },
+        {
+            "q": f"How should you check that you really understand {goal}?",
+            "options": [
+                "Re-read your notes many times",
+                "Build or solve something without looking",
+                "Ask a friend to do it for you",
+                "Skip to the next topic",
+            ],
+            "answer": 1,
+            "explanation": "Applying knowledge shows what you really know.",
+        },
+        {
+            "q": "What should you do when a topic feels too hard?",
+            "options": [
+                "Break it into smaller parts",
+                "Give up on it",
+                "Ignore it completely",
+                "Copy the answer without reading it",
+            ],
+            "answer": 0,
+            "explanation": "Small parts are easier to understand one at a time.",
+        },
+        {
+            "q": "Why is revision important?",
+            "options": [
+                "It is not important",
+                "It makes you forget less",
+                "It replaces practice",
+                "It is only for exams",
+            ],
+            "answer": 1,
+            "explanation": "Revising regularly moves knowledge into long-term memory.",
+        },
+    ]
+
+
 @app.route('/api/quiz', methods=['POST'])
 def quiz():
     data = request.get_json(silent=True) or {}
@@ -223,10 +288,10 @@ def quiz():
         return jsonify({"error": "Send a goal"}), 400
 
     try:
-        return jsonify({"goal": goal, "questions": ai_quiz(goal, level, topics)})
+        return jsonify({"goal": goal, "questions": ai_quiz(goal, level, topics), "source": "ai"})
     except Exception as e:
-        print("Quiz failed:", repr(e))
-        return jsonify({"error": "The quiz maker is busy. Wait a minute and try again."}), 503
+        print("Quiz failed, using template quiz:", repr(e))
+        return jsonify({"goal": goal, "questions": template_quiz(goal), "source": "template"})
 
 
 # ====================== 3. FOLLOW-UP QUESTIONS ======================
