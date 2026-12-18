@@ -3,6 +3,7 @@ import os
 import re
 import time
 
+import requests
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
@@ -26,8 +27,12 @@ cred = credentials.Certificate(json.loads(_key) if _key else "firebase-key.json"
 firebase_admin.initialize_app(cred)
 db = firestore.client()
 
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-# Tries these models in order. Add GEMINI_MODEL=... in .env to try one first.
+# --- AI providers. Tried in this order: Groq (if GROQ_API_KEY is set), then Gemini (if GEMINI_API_KEY is set).
+GROQ_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODELS = [m for m in [os.getenv("GROQ_MODEL"), "openai/gpt-oss-120b", "openai/gpt-oss-20b"] if m]
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+client = genai.Client(api_key=GEMINI_KEY) if GEMINI_KEY else None
+# Gemini models, tried in order. Add GEMINI_MODEL=... in .env to try one first.
 MODELS = [m for m in [os.getenv("GEMINI_MODEL"), "gemini-3.8-flash", "gemini-3.5-flash"] if m]
 LEVELS = ("Beginner", "Intermediate", "Advanced")
 # Demo switch: set AI_ENABLED=false (Render / .env) to skip the AI and use instant templates
@@ -38,27 +43,68 @@ def txt(value, limit=300):
     return str(value).strip()[:limit]
 
 
+def parse_json(text):
+    """Turn the AI's reply into a Python object, even if it wrapped the JSON in ``` fences."""
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    try:
+        return json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        return json.loads(text[start:end + 1])
+
+
+def call_groq(model, prompt, system):
+    body = {
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.6,
+        "max_completion_tokens": 4096,
+    }
+    if "gpt-oss" in model:
+        body["reasoning_effort"] = "low"  # faster, uses fewer free tokens
+    r = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {GROQ_KEY}"},
+        json=body,
+        timeout=45,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"Groq {r.status_code}: {r.text[:300]}")
+    return r.json()["choices"][0]["message"]["content"]
+
+
+def call_gemini(model, prompt, system):
+    resp = client.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(system_instruction=system, response_mime_type="application/json"),
+    )
+    return resp.text
+
+
 def ask_json(prompt, check, system="You are an expert teacher. Reply with valid JSON only."):
-    """Ask the AI for JSON. `check` validates and cleans it. Tries each model in turn."""
+    """Ask the AI for JSON. `check` validates and cleans it. Tries Groq models, then Gemini models."""
     if not AI_ENABLED:
         raise RuntimeError("AI is switched off (AI_ENABLED=false)")
+    attempts = []
+    if GROQ_KEY:
+        attempts += [("Groq", m, call_groq) for m in dict.fromkeys(GROQ_MODELS)]
+    if client:
+        attempts += [("Gemini", m, call_gemini) for m in dict.fromkeys(MODELS)]
+    if not attempts:
+        raise RuntimeError("No AI key set (GROQ_API_KEY or GEMINI_API_KEY)")
+
     last_error = None
-    for model in dict.fromkeys(MODELS):  # skip duplicates
-        for attempt in range(2):  # one quick retry for temporary 503 spikes
+    for provider, model, call in attempts:
+        for attempt in range(2):  # one quick retry for temporary "busy" errors
             try:
-                resp = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system,
-                        response_mime_type="application/json",
-                    ),
-                )
-                return check(json.loads(resp.text))
+                return check(parse_json(call(model, prompt, system)))
             except Exception as e:
-                print(f"AI call failed with {model} (try {attempt + 1}):", repr(e))
+                print(f"AI call failed with {provider} {model} (try {attempt + 1}):", repr(e))
                 last_error = e
-                if "503" in str(e) and attempt == 0:
+                if attempt == 0 and any(c in str(e) for c in ("503", "502", "500")):
                     time.sleep(1.5)
                     continue
                 break  # not a temporary error: go to the next model
